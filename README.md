@@ -5,7 +5,7 @@ trusted with the database**. It runs on a 48 GB Apple Silicon laptop (edge) and 
 only scrubbed context to a frontier model (cloud).
 
 > **Origin:** this repository implements the plan
-> [*Agentic AI Zero-Trust Implementation Plan: Hybrid Edge-to-Cloud Architecture*](https://docs.google.com/document/d/1Td433Ycb-rsvjzvhzjrRsmziXhfF28jFC40Swufrhko/edit?tab=t.0#heading=h.g7tw4clzvavf).
+> *Agentic AI Zero-Trust Implementation Plan: Hybrid Edge-to-Cloud Architecture*.
 > See [Alignment with the plan](#alignment-with-the-implementation-plan) for where the
 > code follows it and where it deliberately differs.
 
@@ -335,7 +335,7 @@ tests/        test_sql_guard.py · test_red_team_e2e.py
 
 ## Implementation status
 
-Mapped to the phases of the [implementation plan](https://docs.google.com/document/d/1Td433Ycb-rsvjzvhzjrRsmziXhfF28jFC40Swufrhko/edit?tab=t.0#heading=h.g7tw4clzvavf):
+Mapped to the phases of the implementation plan:
 
 | Phase (plan days) | Scope | Status |
 |---|---|---|
