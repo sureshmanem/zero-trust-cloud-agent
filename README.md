@@ -372,3 +372,9 @@ Mapped to the phases of the [implementation plan](https://docs.google.com/docume
   task reach AWS APIs over the internet. Use `cost_profile = "hardened"` before any real data.
 * Security groups cannot filter by domain; add AWS Network Firewall (or an egress proxy)
   to restrict orchestrator egress to `openrouter.ai`.
+
+## Contributions
+
+This is a personal proof of concept and is **not accepting contributions** (issues or pull
+requests) at this time. You're welcome to read the code. No license is granted yet, so
+default copyright applies.
