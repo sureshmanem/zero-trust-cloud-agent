@@ -73,6 +73,51 @@ controls that don't depend on the LLM behaving well:
 | No static credentials in containers or Git | `.gitignore`/`.containerignore`, Vault-only key retrieval, `setup_vault.sh` revokes root |
 | OpenRouter spend is hard-capped | set a credit limit on the OpenRouter key (see [Cost](#cost-estimate)) |
 
+## What we will learn from this project
+
+The POC exists to **reduce uncertainty before investing in a pilot**. It produces two
+kinds of learning: skills the team builds, and questions only a working system can answer.
+
+### Skills and patterns the team gains
+
+| Area | What you learn by building it | Where in the repo |
+|---|---|---|
+| **Zero-trust for AI agents** | Treat the LLM as an *untrusted* component. Put the trust boundary in deterministic code and infrastructure, not in prompts. | whole repo, `tests/test_red_team_e2e.py` |
+| **Model Context Protocol (MCP)** | Build a typed MCP server and client (stdio + Streamable HTTP, SDK 2.x), structured tool output, and error semantics that don't leak internals. | `mcp_server/server.py`, `orchestrator/tools.py` |
+| **Dynamic secrets with Vault** | Database secrets engine, per-request 5-min users, lease revocation, `rotate-root`, AppRole vs AWS IAM vs GCP auth, path-scoped policies, removing standing root tokens. | `mcp_server/vault_client.py`, `scripts/setup_vault.sh` |
+| **SQL safety by construction** | Use AST analysis (sqlglot) instead of regex: writable CTEs, set-operation injection, whole-row references, `LIMIT` rewriting, and why you regenerate SQL instead of passing it through. | `mcp_server/sql_guard.py` |
+| **Database least privilege** | Column-level grants, read-only roles, `statement_timeout`, and defence in depth that holds even if the application layer fails. | `scripts/init_db.sql` |
+| **Agent orchestration** | LangGraph state machines, `interrupt_before` HITL, checkpoint persistence and resume, and approvals bound to the exact action. | `orchestrator/graph.py`, `orchestrator/cli.py` |
+| **Prompt-injection defence** | Spotlighting, quarantining suspicious data, taint tracking, and why detection alone is never enough. | `orchestrator/security.py` |
+| **Hybrid edge/cloud LLM routing** | Running quantized models on Apple Silicon (MLX), local PII redaction and embeddings, and what to send to a frontier model vs keep local. | `orchestrator/models.py` |
+| **LLM observability** | OpenTelemetry/OpenInference traces in Phoenix, correlating trace IDs with approvals and audit logs, keeping PII out of telemetry. | `orchestrator/tracing.py` |
+| **Cloud security engineering** | Per-task IAM roles bound to Vault, SG-to-SG rules, private vs public subnets, VPC endpoints, and what each control actually costs. | `infra/main.tf` |
+| **Cost engineering** | Cost profiles, scale-to-zero, ephemeral environments, and LLM spend caps. Knowing which security controls cost money and which are free. | [Cost estimate](#cost-estimate) |
+| **Adversarial testing** | Writing red-team tests that assume a *compromised* model and assert on invariants, not on model behaviour. | `tests/` |
+
+### Questions the POC should answer (measure these)
+
+| Question | Why it matters for a go/no-go | How to measure |
+|---|---|---|
+| Does the agent actually speed up diagnosis? | It's the business value. Without it, nothing else matters. | Time a set of seeded incidents (payment-failure spike, missing index, lock waits) with and without the agent. Review the answer quality. |
+| How good is a local 14B model at PII redaction? | Decides whether edge redaction is enough or a dedicated PII service is needed | Run synthetic records with known PII through `scrub_free_text`. Count misses and over-redactions. |
+| How often does the guard block legitimate queries? | False positives frustrate users and push them to bypass the tool | Log `sql_blocked` events during trials. Review each one. |
+| Does per-call HITL cause approval fatigue? | Rubber-stamping defeats the control | Track approval time and rejection rate per session (traces and CLI). Consider risk-based gating if fatigue appears. |
+| What latency do JIT credentials add? | Decides whether per-request users scale or need short-lived pooling | Compare tool-call latency with Vault on vs off (Phoenix spans, `duration_ms`). |
+| What does one investigation really cost? | Validates the [cost model](#cost-estimate) for a pilot budget | OpenRouter usage per trace ID across trials. |
+| Which model tier is good enough? | The biggest cost lever | Run the same incident set across a Claude Sonnet-class model, a DeepSeek-class model and `PLANNER_BACKEND=local`. Compare answer quality per dollar. |
+| Do injection defences hold against new payloads? | Heuristic detection degrades, so the deterministic layers must carry the load | Add new payloads to `test_red_team_e2e.py`. Confirm invariants hold even when detection misses. |
+| What does it take to operate Vault? | Hidden operational cost (unseal, upgrades, policies) | Note setup and maintenance effort during the POC. Compare with HCP Vault vs self-hosting. |
+
+### Expected outcome
+
+A go/no-go recommendation for a pilot with:
+* measured time saved and cost per investigation;
+* a validated security model (red-team results);
+* a list of gaps to close before real data is used (see [Known limitations](#known-limitations-poc)).
+
+## Architecture
+
 ```
             ┌──────────────────────── laptop (edge) ───────────────────────────┐
  operator ─►│ orchestrator (LangGraph)                                         │
@@ -103,51 +148,80 @@ controls that don't depend on the LLM behaving well:
 | **HITL** | `graph.py` `interrupt_before=["execute_tool"]` | Every tool call needs approval **bound to a SHA-256 fingerprint of the exact call**; tampering after approval fails closed. |
 | **Indirect-injection defence** | `security.py`, `graph.py` | Regex + nomic-embedding screen on tool output; suspicious cells are **quarantined** before any model sees them; data is nonce-spotlighted; context marked *tainted* and flagged in the approval UI. |
 | **PII egress control** | `security.py`, `models.py` | Regex (Luhn-checked PANs, emails, phones, SSNs, secrets) + local Qwen redaction before OpenRouter; output filter on the final answer; raw rows never written to checkpoints. `REQUIRE_LOCAL_SCRUB=true` fails closed. |
-| **Network** | `infra/main.tf` | MCP task in subnets with **no internet route**; RDS reachable only from MCP SG + Vault; orchestrator has no path to RDS and an IAM explicit deny on `rds-db:connect`. |
+| **Network** | `infra/main.tf` | Nothing is reachable from the internet. Only the orchestrator SG can reach MCP. RDS is reachable only from the MCP SG and Vault. The orchestrator has no path to the DB and an IAM explicit deny on `rds-db:connect`. In the `hardened` profile, the MCP task also has **no internet route** (VPC endpoints only). |
 
 ## Cost estimate
 
-All figures are **approximate monthly list prices** (USD, AWS `us-east-1`, on-demand,
-ARM64). Verify with the AWS Pricing Calculator and current OpenRouter/HCP pricing before
-committing. There are three deployment tiers:
+This is a **proof of concept**, so the defaults are tuned for minimum spend. The
+zero-trust core is **never** traded for cost: no static secrets, 5-minute JIT DB users,
+separate workload identities, the AST guard, HITL, and no DB path for the orchestrator
+are identical in every option.
 
-| Tier | What runs where | ≈ Monthly cost |
+All figures are **approximate monthly list prices** (USD, AWS `us-east-1`, ARM64,
+on-demand). Verify with the AWS Pricing Calculator before committing.
+
+### Recommended POC path: spend almost nothing
+
+| Option | When to use it | ≈ Cost |
 |---|---|---|
-| **A. Local dev** (this repo, `make up`) | Everything on the laptop; only frontier LLM calls leave the machine | **$0 infra + LLM usage** (capped, e.g. $15) |
-| **B. Lean cloud POC** (plan's target) | ECS/Cloud Run tasks + Neon free tier + HCP Vault starter + Langfuse/Phoenix free | **~$20–40** |
-| **C. Hardened AWS** (`infra/main.tf` as written) | RDS 17, NAT, 4 interface endpoints × 2 AZ, KMS, flow logs, always-on MCP task | **~$140–160 + Vault + LLM** |
+| **1. Local only** (`make up`) | Day-to-day development, all tests, red-teaming, demos from the laptop. Covers ~90% of what the POC needs to prove. | **$0 infra** + LLM usage |
+| **2. Ephemeral cloud demo** (`cost_profile = "poc"`, then `terraform destroy`) | Proving the cloud identity path (ECS task role → Vault) for a review or demo | **~$0.02–0.05 per hour** while up |
+| **3. Always-available POC** (`cost_profile = "poc"` + Neon free tier) | Stakeholders want to try it during working hours for a few weeks | **~$4–6/month** (~$18–20 with RDS) |
+| 4. Hardened (`cost_profile = "hardened"`) | Only after the POC is approved, for a pilot handling real data | ~$140–160/month |
 
-### Tier C breakdown (`infra/main.tf`)
+### What the `poc` profile changes (default in `infra/`)
 
-| Resource | Basis | ≈ $/month |
+| Hardened item | `poc` profile instead | Saves ≈ /month | Security trade-off |
+|---|---|---|---|
+| 4 interface VPC endpoints × 2 AZ | Public AWS endpoints over TLS (free S3 gateway endpoint kept) | ~$58 | MCP task gets an outbound internet route on 443. Inbound stays closed; SG egress is still limited to 443, DB and Vault. |
+| NAT gateway + public IPv4 | Tasks in public subnets with a public IP, **no inbound rules** | ~$37 | Same as above |
+| RDS `db.t4g.small`, CMK, Performance Insights, 7-day backups | `db.t4g.micro`, AWS-managed key, 1-day backups, or `external_database_host` (Neon free) | ~$13–27 | None material for synthetic data |
+| MCP task 0.5 vCPU / 1 GB, 24×7 | 0.25 vCPU / 0.5 GB, **scaled to 0 nights & weekends** (`mcp_business_hours_only`) | ~$12 | None |
+| Flow logs, Container Insights, 30-day logs | Off; 7-day logs | ~$5–10 | Less forensic data |
+| Customer-managed KMS key | AWS-managed keys | ~$1 | None material |
+
+### `poc` profile breakdown (~242 business hours/month)
+
+| Resource | ≈ $/month |
+|---|---|
+| Fargate MCP task, 0.25 vCPU / 0.5 GB ARM, business hours | ~2.5 |
+| Public IPv4 for the MCP task (business hours) | ~1.2 |
+| Orchestrator task (on demand, stops itself after 1 h) | <1 |
+| CloudWatch Logs (7 days), ECR (lifecycle keeps 5 images) | ~1 |
+| PostgreSQL: Neon free tier / RDS `db.t4g.micro` + 20 GB gp3 (12-month free tier may apply to new accounts) | 0 / ~14 |
+| **Total** | **~$4–6** (Neon) / **~$18–20** (RDS) |
+
+**Vault** isn't provisioned by this Terraform. For a POC, the cheapest options are:
+* run the cloud demo **ephemerally** against a short-lived Vault you start for the session, or
+* use the plan's suggested HCP Vault starter tier. Check current HCP pricing: dedicated tiers cost much more.
+
+AWS Secrets Manager rotation is *not* a drop-in replacement for per-request dynamic users.
+
+### LLM usage cost (usually the biggest line item)
+
+* **Edge (LM Studio):** $0 marginal cost. Runs on the laptop GPU.
+* **Frontier (OpenRouter):** one investigation is ~3–5 planner calls plus one synthesis,
+  roughly **15–30k input and 1–3k output tokens**. Per-question cost ≈
+  `in_tokens × in_price + out_tokens × out_price`.
+
+| Setting | ≈ per investigation | $5 cap buys |
 |---|---|---|
-| Interface VPC endpoints (ecr.api, ecr.dkr, logs, sts) | 4 × 2 AZ × ~$0.01/h | ~58 |
-| NAT gateway + its public IPv4 | ~$0.045/h + ~$0.005/h, plus ~$0.045/GB processed | ~37 |
-| RDS PostgreSQL 17 `db.t4g.small`, single-AZ, 20 GB | instance + storage (7-day Performance Insights is free) | ~27 |
-| Fargate MCP server, 0.5 vCPU / 1 GB ARM, 24×7 | vCPU-h + GB-h | ~14 |
-| Orchestrator tasks (on demand via ECS Exec) | billed only while a session runs | <1 |
-| CloudWatch logs, VPC flow logs, Container Insights | depends on volume | ~3–10 |
-| KMS key, ECR storage, Cloud Map | | ~2 |
-| **Subtotal** | | **~140–150** |
-| Vault | self-hosted on a small Fargate task (~$10–15), or HCP Vault (Dedicated tiers cost substantially more than the starter tier assumed in the plan) | varies |
+| Claude Sonnet-class (~$3/M in, ~$15/M out) | $0.06–0.14 | ~40–80 |
+| DeepSeek-class (roughly 10× cheaper) | ~$0.01 | ~500 |
+| `PLANNER_BACKEND=local` (only synthesis goes to the cloud) | ~60–70% less than the rows above | — |
 
-**Getting from tier C to the plan's $20–40:**
-* Use **Neon/Supabase** (serverless PG 17) instead of RDS: saves ~$27.
-* Use **single-AZ** interface endpoints: saves ~$29. Dropping them entirely (MCP egress via NAT, restricted by SG) saves ~$58, but weakens the "no internet route for the DB-capable task" property.
-* Set MCP `desired_count = 0` outside working hours, or use **Cloud Run**
-  (`scripts/deploy_cloudrun.sh`), which scales to zero.
-* Keep the NAT only if the orchestrator runs in AWS. If it runs on the laptop (edge), it isn't needed.
+POC levers:
+* Put a **hard credit limit on the OpenRouter key**: $5–10/month is plenty for a POC (the plan uses $15).
+* Use a cheap model by default and switch to a frontier model only for demos.
+* Keep `MAX_TOOL_CALLS=4`.
+* Use `PLANNER_BACKEND=local` on a 48 GB Mac.
 
-### LLM usage cost
+The key lives only in Vault (`kv/llm/openrouter`), so rotating it is one `vault kv put`.
 
-* **Edge (LM Studio):** $0 marginal cost. It runs on the laptop's GPU.
-* **Frontier (OpenRouter):** a typical investigation is ~3–5 planner calls plus one
-  synthesis, roughly **15–30k input and 1–3k output tokens**.
-  * With a Claude Sonnet-class model (~$3/M input, ~$15/M output) that is **~$0.06–0.14 per investigation**, so a $15 cap covers roughly 100–250 investigations.
-  * DeepSeek-class models cost an order of magnitude less.
-  * Per-question cost ≈ `in_tokens × in_price + out_tokens × out_price`. `MAX_TOOL_CALLS` bounds it.
-* **Hard cap:** set a **credit limit on the OpenRouter API key** (the plan uses $15/month).
-  The key lives only in Vault (`kv/llm/openrouter`), so rotating it is one `vault kv put`.
+### Bottom line
+
+A realistic POC budget is **under $10/month**. That's options 1–3 plus a $5–10 OpenRouter
+cap, well under the plan's $20–40 target.
 
 ### Engineering effort
 
@@ -227,18 +301,22 @@ make test-live   # ZT_LIVE=1: real MCP stdio server → Vault → Postgres 17
 
 ## Deploying
 
-**AWS ECS Fargate** — `infra/`:
+**AWS ECS Fargate** — `infra/` (defaults to the low-cost `poc` profile):
 
 ```bash
 make images   # tag & push to the ECR repos output by terraform
 cd infra && terraform init && terraform apply \
-  -var vault_addr=https://vault.internal:8200 -var 'vault_cidrs=["10.50.0.0/16"]' \
+  -var vault_addr=https://vault.example:8200 -var 'vault_cidrs=["203.0.113.0/24"]' \
   -var mcp_image_tag=v1 -var orchestrator_image_tag=v1
+  # optional: -var external_database_host=<neon-host>   (skip RDS, use Neon free tier)
+  # optional: -var cost_profile=hardened                (private subnets, NAT, VPC endpoints)
 terraform output vault_aws_auth_bindings   # bind task roles → Vault policies
 terraform output run_hitl_cli              # start the orchestrator & attach via ECS Exec
+terraform destroy                          # POC: tear down after the demo
 ```
 
-Then configure Vault's DB engine against RDS with the master secret (`rds_master_secret_arn`)
+Then configure Vault's DB engine against the database (for RDS, use the master secret in
+`rds_master_secret_arn`)
 and run `rotate-root`, exactly as `setup_vault.sh` does locally.
 
 **Google Cloud Run** — `scripts/deploy_cloudrun.sh <tag>` (internal-only MCP service, IAM
@@ -251,7 +329,7 @@ mcp_server/   server.py (3 typed MCP tools) · sql_guard.py · vault_client.py
 orchestrator/ graph.py (LangGraph + HITL) · models.py (LM Studio/OpenRouter router)
               security.py (PII/injection) · tools.py (MCP client) · cli.py · tracing.py · config.py
 scripts/      init_db.sql · setup_vault.sh · deploy_cloudrun.sh
-infra/        main.tf · variables.tf (ECS Fargate, RDS 17, VPC endpoints, separate IAM roles)
+infra/        main.tf · variables.tf (ECS Fargate, poc/hardened cost profiles, RDS 17 or Neon, separate IAM roles)
 tests/        test_sql_guard.py · test_red_team_e2e.py
 ```
 
@@ -275,11 +353,11 @@ Mapped to the phases of the [implementation plan](https://docs.google.com/docume
 | Tools `list_tables`, `describe_table`, `execute_read_only_sql` | `describe_schema`, `run_readonly_query`, `database_health` | Listing and describing are merged into one PII-filtered call. A fixed-SQL health tool covers diagnostics that would otherwise need catalog access, which the guard forbids. |
 | HITL gate "whenever a plan touches `audit_logs`" | HITL on **every** tool call; `audit_logs` is not readable at all | Stricter. Approval is fingerprint-bound to the exact query. |
 | Dynamic role `default_ttl=5m`, `max_ttl=15m` | `5m` / `5m`, plus revocation right after each call | No renewals are needed for single queries. |
-| Neon / Supabase for target DB and checkpoints | Local Postgres 17 (Podman); RDS 17 in `infra/`; SQLite checkpoints, or Postgres via a Vault-held DSN | Runs fully offline for development. Checkpoints are kept apart from the diagnosed DB. Neon only needs a different `PG_HOST` plus a Vault DB connection. |
+| Neon / Supabase for target DB and checkpoints | Local Postgres 17 (Podman). In the cloud: Neon via `external_database_host`, or RDS 17. SQLite checkpoints, or Postgres via a Vault-held DSN | Runs fully offline for development. Checkpoints are kept apart from the diagnosed DB. |
 | Langfuse Cloud tracing | Arize Phoenix (local, OTLP) | Keeps traces on the laptop during development. Any OTLP backend, Langfuse included, can be targeted via `PHOENIX_COLLECTOR_ENDPOINT`. |
 | Frontier models e.g. `deepseek/deepseek-v4-pro`, `google/gemini-4-hydrogen` | Any OpenRouter slug via `FRONTIER_MODEL` | The model is a config choice, not a code change. |
 | Quantized 8B–14B edge model (~6–9 GB) | Qwen3-14B MLX 4-bit, budgeted at ~10–13 GB including KV cache | The plan's figure excludes context/KV cache. Qwen3-8B fits the plan's number. |
-| Egress allowed "strictly to OpenRouter, Vault, Neon, Langfuse" | SG-level egress isolation; the MCP task has no internet route | Security groups can't filter by domain. FQDN allow-listing needs AWS Network Firewall or an egress proxy (see below). |
+| Egress allowed "strictly to OpenRouter, Vault, Neon, Langfuse" | SG-level egress isolation. In `hardened`, the MCP task has no internet route; in `poc`, it has outbound 443 only | Security groups can't filter by domain. FQDN allow-listing needs AWS Network Firewall or an egress proxy (see below). |
 | `podman machine init --memory 6144` | Same recommendation in the Quickstart | — |
 
 ## Known limitations (POC)
@@ -290,5 +368,7 @@ Mapped to the phases of the [implementation plan](https://docs.google.com/docume
 * Regex/embedding injection screens are heuristics. Containment rests on the deterministic
   layers (guard, DB grants, HITL, read-only tools), which the red-team test exercises with
   detection deliberately evaded.
+* The default `poc` Terraform profile gives tasks public IPs (no inbound rules) and lets the MCP
+  task reach AWS APIs over the internet. Use `cost_profile = "hardened"` before any real data.
 * Security groups cannot filter by domain; add AWS Network Firewall (or an egress proxy)
   to restrict orchestrator egress to `openrouter.ai`.

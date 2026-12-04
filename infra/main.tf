@@ -1,22 +1,26 @@
 # =============================================================================
 # Zero-Trust CloudOps Agent on AWS ECS Fargate
 #
-#   ┌──────────── app subnets (egress via NAT) ─────────────┐
-#   │  orchestrator task ── 443 ──► NAT ──► OpenRouter      │
-#   │        │ 8765 (SG→SG only)                            │
-#   └────────┼──────────────────────────────────────────────┘
-#   ┌────────▼────── data subnets (NO internet route) ───────┐
-#   │  mcp-server task ── 5432 ──► RDS PostgreSQL 17         │
-#   │        └── 443 ──► VPC endpoints (ECR, logs, STS)      │
-#   └────────────────────────────────────────────────────────┘
-#   Both tasks ── 8200 ──► Vault (AWS IAM auth, bound to *their own* task role ARN)
+# Two cost profiles (var.cost_profile):
 #
-# * No static secrets: RDS master password is AWS-managed (Secrets Manager) and is
-#   only used by Vault; agents get 5-minute dynamic DB users from Vault.
-# * The orchestrator has no network path to RDS (no SG rule) and no Vault policy for DB creds.
-# * The MCP server has no internet egress at all (no NAT route, VPC endpoints only).
-# * Domain-level egress allow-listing (openrouter.ai only) needs AWS Network Firewall or
-#   an egress proxy in front of the NAT; security groups cannot filter by FQDN.
+#  "poc" (default, ~$5–20/month)          "hardened" (~$140–160/month)
+#  ─────────────────────────────          ────────────────────────────────────────
+#  tasks in public subnets, public IP,    orchestrator in private app subnets (NAT);
+#  NO inbound from the internet (SGs)     MCP in data subnets with NO internet route
+#  MCP egress: 443 (ECR/logs) + DB+Vault  MCP egress: VPC endpoints + DB + Vault only
+#  RDS db.t4g.micro, or external Neon     RDS db.t4g.small, CMK encryption, PI
+#  MCP scaled to 0 outside work hours     MCP always on, flow logs, Container Insights
+#
+# Invariant in BOTH profiles (the zero-trust core is never traded for cost):
+#  * no static secrets: RDS master password is AWS-managed and handed to Vault, then rotated;
+#    agents get 5-minute dynamic DB users from Vault;
+#  * separate IAM task roles bound to separate Vault policies;
+#  * the orchestrator has no SG path to the database and an IAM explicit deny on DB access;
+#  * only the orchestrator SG may reach the MCP server; nothing is reachable from the internet.
+#
+#   orchestrator ──8765 (SG→SG)──► mcp-server ──5432──► PostgreSQL 17
+#        │                            │
+#        └── 443 ► OpenRouter          └── 8200 ► Vault (AWS IAM auth, per-task role)
 # =============================================================================
 
 terraform {
@@ -32,7 +36,7 @@ terraform {
 provider "aws" {
   region = var.aws_region
   default_tags {
-    tags = merge({ Project = var.project, ManagedBy = "terraform", DataClass = "restricted" }, var.tags)
+    tags = merge({ Project = var.project, ManagedBy = "terraform", CostProfile = var.cost_profile }, var.tags)
   }
 }
 
@@ -47,6 +51,24 @@ locals {
   name       = var.project
   account_id = data.aws_caller_identity.current.account_id
   mcp_port   = 8765
+
+  hardened = var.cost_profile == "hardened"
+  use_rds  = var.external_database_host == ""
+
+  # Profile-dependent sizing (explicit variables win when set).
+  db_instance_class  = coalesce(var.db_instance_class, local.hardened ? "db.t4g.small" : "db.t4g.micro")
+  mcp_cpu            = local.hardened ? 512 : 256
+  mcp_memory         = local.hardened ? 1024 : 512
+  log_retention_days = coalesce(var.log_retention_days, local.hardened ? 30 : 7)
+  kms_key_arn        = one(aws_kms_key.data[*].arn) # null in the poc profile
+
+  # Network placement.
+  mcp_subnets      = local.hardened ? aws_subnet.data[*].id : aws_subnet.public[*].id
+  orch_subnets     = local.hardened ? aws_subnet.app[*].id : aws_subnet.public[*].id
+  assign_public_ip = !local.hardened
+
+  pg_host = local.use_rds ? one(aws_db_instance.ops[*].address) : var.external_database_host
+  pg_port = local.use_rds ? one(aws_db_instance.ops[*].port) : var.external_database_port
 }
 
 # ============================================================================ network
@@ -56,14 +78,6 @@ resource "aws_vpc" "this" {
   enable_dns_support   = true
   enable_dns_hostnames = true
   tags                 = { Name = "${local.name}-vpc" }
-}
-
-resource "aws_flow_log" "vpc" {
-  vpc_id               = aws_vpc.this.id
-  traffic_type         = "ALL"
-  log_destination_type = "cloud-watch-logs"
-  log_destination      = aws_cloudwatch_log_group.flow.arn
-  iam_role_arn         = aws_iam_role.flow_logs.arn
 }
 
 resource "aws_subnet" "public" {
@@ -94,16 +108,6 @@ resource "aws_internet_gateway" "this" {
   vpc_id = aws_vpc.this.id
 }
 
-resource "aws_eip" "nat" {
-  domain = "vpc"
-}
-
-resource "aws_nat_gateway" "this" {
-  allocation_id = aws_eip.nat.id
-  subnet_id     = aws_subnet.public[0].id
-  depends_on    = [aws_internet_gateway.this]
-}
-
 resource "aws_route_table" "public" {
   vpc_id = aws_vpc.this.id
   route {
@@ -118,11 +122,27 @@ resource "aws_route_table_association" "public" {
   route_table_id = aws_route_table.public.id
 }
 
+# --- hardened only: NAT for the private app tier (~$37/month) ------------------
+resource "aws_eip" "nat" {
+  count  = local.hardened ? 1 : 0
+  domain = "vpc"
+}
+
+resource "aws_nat_gateway" "this" {
+  count         = local.hardened ? 1 : 0
+  allocation_id = aws_eip.nat[0].id
+  subnet_id     = aws_subnet.public[0].id
+  depends_on    = [aws_internet_gateway.this]
+}
+
 resource "aws_route_table" "app" {
   vpc_id = aws_vpc.this.id
-  route {
-    cidr_block     = "0.0.0.0/0"
-    nat_gateway_id = aws_nat_gateway.this.id
+  dynamic "route" {
+    for_each = local.hardened ? [1] : []
+    content {
+      cidr_block     = "0.0.0.0/0"
+      nat_gateway_id = aws_nat_gateway.this[0].id
+    }
   }
 }
 
@@ -148,6 +168,35 @@ resource "aws_default_security_group" "default" {
   vpc_id = aws_vpc.this.id
 }
 
+# S3 gateway endpoint is free: keep it in both profiles (ECR layers stay off the internet path).
+resource "aws_vpc_endpoint" "s3" {
+  vpc_id            = aws_vpc.this.id
+  service_name      = "com.amazonaws.${var.aws_region}.s3"
+  vpc_endpoint_type = "Gateway"
+  route_table_ids   = [aws_route_table.public.id, aws_route_table.app.id, aws_route_table.data.id]
+}
+
+# --- hardened only: interface endpoints so the MCP task needs no internet (~$58/month)
+resource "aws_vpc_endpoint" "interface" {
+  for_each            = local.hardened ? toset(["ecr.api", "ecr.dkr", "logs", "sts"]) : toset([])
+  vpc_id              = aws_vpc.this.id
+  service_name        = "com.amazonaws.${var.aws_region}.${each.value}"
+  vpc_endpoint_type   = "Interface"
+  subnet_ids          = aws_subnet.data[*].id
+  security_group_ids  = [aws_security_group.vpce.id]
+  private_dns_enabled = true
+}
+
+# --- hardened only: VPC flow logs ----------------------------------------------
+resource "aws_flow_log" "vpc" {
+  count                = local.hardened ? 1 : 0
+  vpc_id               = aws_vpc.this.id
+  traffic_type         = "ALL"
+  log_destination_type = "cloud-watch-logs"
+  log_destination      = aws_cloudwatch_log_group.flow[0].arn
+  iam_role_arn         = aws_iam_role.flow_logs[0].arn
+}
+
 # ============================================================================ security groups
 
 resource "aws_security_group" "orchestrator" {
@@ -158,7 +207,7 @@ resource "aws_security_group" "orchestrator" {
 
 resource "aws_security_group" "mcp" {
   name        = "${local.name}-mcp"
-  description = "MCP tool server: ingress only from orchestrator; egress to RDS, Vault, VPC endpoints"
+  description = "MCP tool server: ingress only from orchestrator; egress to DB, Vault, AWS APIs"
   vpc_id      = aws_vpc.this.id
 }
 
@@ -170,7 +219,7 @@ resource "aws_security_group" "rds" {
 
 resource "aws_security_group" "vpce" {
   name        = "${local.name}-vpce"
-  description = "Interface VPC endpoints"
+  description = "Interface VPC endpoints (hardened profile)"
   vpc_id      = aws_vpc.this.id
 }
 
@@ -190,7 +239,7 @@ resource "aws_vpc_security_group_egress_rule" "orch_https" {
   ip_protocol       = "tcp"
   from_port         = 443
   to_port           = 443
-  description       = "OpenRouter + AWS APIs via NAT (FQDN-filter with Network Firewall in prod)"
+  description       = "OpenRouter + AWS APIs (FQDN-filter with Network Firewall in prod)"
 }
 
 resource "aws_vpc_security_group_egress_rule" "orch_vault" {
@@ -214,12 +263,23 @@ resource "aws_vpc_security_group_ingress_rule" "mcp_from_orch" {
 }
 
 resource "aws_vpc_security_group_egress_rule" "mcp_to_rds" {
+  count                        = local.use_rds ? 1 : 0
   security_group_id            = aws_security_group.mcp.id
   referenced_security_group_id = aws_security_group.rds.id
   ip_protocol                  = "tcp"
   from_port                    = 5432
   to_port                      = 5432
-  description                  = "PostgreSQL"
+  description                  = "PostgreSQL (RDS)"
+}
+
+resource "aws_vpc_security_group_egress_rule" "mcp_to_external_db" {
+  count             = local.use_rds ? 0 : 1
+  security_group_id = aws_security_group.mcp.id
+  cidr_ipv4         = "0.0.0.0/0"
+  ip_protocol       = "tcp"
+  from_port         = var.external_database_port
+  to_port           = var.external_database_port
+  description       = "External PostgreSQL (e.g. Neon) over TLS"
 }
 
 resource "aws_vpc_security_group_egress_rule" "mcp_vault" {
@@ -233,6 +293,7 @@ resource "aws_vpc_security_group_egress_rule" "mcp_vault" {
 }
 
 resource "aws_vpc_security_group_egress_rule" "mcp_vpce" {
+  count                        = local.hardened ? 1 : 0
   security_group_id            = aws_security_group.mcp.id
   referenced_security_group_id = aws_security_group.vpce.id
   ip_protocol                  = "tcp"
@@ -250,8 +311,19 @@ resource "aws_vpc_security_group_egress_rule" "mcp_s3" {
   description       = "ECR image layers (S3 gateway endpoint)"
 }
 
+resource "aws_vpc_security_group_egress_rule" "mcp_aws_apis" {
+  count             = local.hardened ? 0 : 1
+  security_group_id = aws_security_group.mcp.id
+  cidr_ipv4         = "0.0.0.0/0"
+  ip_protocol       = "tcp"
+  from_port         = 443
+  to_port           = 443
+  description       = "POC profile: ECR / CloudWatch Logs / STS public endpoints (no VPC endpoints)"
+}
+
 # --- RDS ingress
 resource "aws_vpc_security_group_ingress_rule" "rds_from_mcp" {
+  count                        = local.use_rds ? 1 : 0
   security_group_id            = aws_security_group.rds.id
   referenced_security_group_id = aws_security_group.mcp.id
   ip_protocol                  = "tcp"
@@ -261,7 +333,7 @@ resource "aws_vpc_security_group_ingress_rule" "rds_from_mcp" {
 }
 
 resource "aws_vpc_security_group_ingress_rule" "rds_from_vault" {
-  for_each          = toset(var.vault_cidrs)
+  for_each          = local.use_rds ? toset(var.vault_cidrs) : toset([])
   security_group_id = aws_security_group.rds.id
   cidr_ipv4         = each.value
   ip_protocol       = "tcp"
@@ -270,8 +342,8 @@ resource "aws_vpc_security_group_ingress_rule" "rds_from_vault" {
   description       = "Vault database secrets engine (creates/drops users)"
 }
 
-# --- VPC endpoints
 resource "aws_vpc_security_group_ingress_rule" "vpce_https" {
+  count             = local.hardened ? 1 : 0
   security_group_id = aws_security_group.vpce.id
   cidr_ipv4         = var.vpc_cidr
   ip_protocol       = "tcp"
@@ -279,31 +351,17 @@ resource "aws_vpc_security_group_ingress_rule" "vpce_https" {
   to_port           = 443
 }
 
-resource "aws_vpc_endpoint" "interface" {
-  for_each            = toset(["ecr.api", "ecr.dkr", "logs", "sts"])
-  vpc_id              = aws_vpc.this.id
-  service_name        = "com.amazonaws.${var.aws_region}.${each.value}"
-  vpc_endpoint_type   = "Interface"
-  subnet_ids          = aws_subnet.data[*].id
-  security_group_ids  = [aws_security_group.vpce.id]
-  private_dns_enabled = true
-}
-
-resource "aws_vpc_endpoint" "s3" {
-  vpc_id            = aws_vpc.this.id
-  service_name      = "com.amazonaws.${var.aws_region}.s3"
-  vpc_endpoint_type = "Gateway"
-  route_table_ids   = [aws_route_table.data.id, aws_route_table.app.id]
-}
-
-# ============================================================================ RDS PostgreSQL 17
+# ============================================================================ PostgreSQL 17 (RDS)
+# Skipped entirely when var.external_database_host is set (e.g. Neon free tier).
 
 resource "aws_db_subnet_group" "this" {
+  count      = local.use_rds ? 1 : 0
   name       = "${local.name}-db"
   subnet_ids = aws_subnet.data[*].id
 }
 
 resource "aws_db_parameter_group" "pg17" {
+  count  = local.use_rds ? 1 : 0
   name   = "${local.name}-pg17"
   family = "postgres17"
 
@@ -321,7 +379,9 @@ resource "aws_db_parameter_group" "pg17" {
   }
 }
 
+# hardened only: customer-managed key (~$1/month). POC uses AWS-managed keys (free).
 resource "aws_kms_key" "data" {
+  count               = local.hardened ? 1 : 0
   description         = "${local.name} data-at-rest key (RDS, logs)"
   enable_key_rotation = true
   policy = jsonencode({
@@ -346,28 +406,30 @@ resource "aws_kms_key" "data" {
 }
 
 resource "aws_db_instance" "ops" {
+  count                               = local.use_rds ? 1 : 0
   identifier                          = "${local.name}-ops"
   engine                              = "postgres"
   engine_version                      = "17"
-  instance_class                      = var.db_instance_class
+  instance_class                      = local.db_instance_class
   allocated_storage                   = var.db_allocated_storage_gb
+  storage_type                        = "gp3"
   storage_encrypted                   = true
-  kms_key_id                          = aws_kms_key.data.arn
+  kms_key_id                          = local.kms_key_arn
   db_name                             = var.db_name
   username                            = "vault_admin"
   manage_master_user_password         = true # AWS-managed secret; handed to Vault, then rotate-root
-  db_subnet_group_name                = aws_db_subnet_group.this.name
+  db_subnet_group_name                = aws_db_subnet_group.this[0].name
   vpc_security_group_ids              = [aws_security_group.rds.id]
-  parameter_group_name                = aws_db_parameter_group.pg17.name
+  parameter_group_name                = aws_db_parameter_group.pg17[0].name
   publicly_accessible                 = false
   multi_az                            = false
-  backup_retention_period             = 7
+  backup_retention_period             = local.hardened ? 7 : 1
   deletion_protection                 = var.deletion_protection
   skip_final_snapshot                 = !var.deletion_protection
   final_snapshot_identifier           = var.deletion_protection ? "${local.name}-ops-final" : null
   iam_database_authentication_enabled = true
-  performance_insights_enabled        = true
-  performance_insights_kms_key_id     = aws_kms_key.data.arn
+  performance_insights_enabled        = local.hardened
+  performance_insights_kms_key_id     = local.hardened ? local.kms_key_arn : null
   auto_minor_version_upgrade          = true
   copy_tags_to_snapshot               = true
 }
@@ -378,12 +440,23 @@ resource "aws_ecr_repository" "repo" {
   for_each             = toset(["zt-mcp-server", "zt-orchestrator"])
   name                 = "${local.name}/${each.value}"
   image_tag_mutability = "IMMUTABLE"
+  force_delete         = !local.hardened # POC: `terraform destroy` between demos
   image_scanning_configuration {
     scan_on_push = true
   }
-  encryption_configuration {
-    encryption_type = "KMS"
-  }
+}
+
+resource "aws_ecr_lifecycle_policy" "repo" {
+  for_each   = aws_ecr_repository.repo
+  repository = each.value.name
+  policy = jsonencode({
+    rules = [{
+      rulePriority = 1
+      description  = "keep the last 5 images"
+      selection    = { tagStatus = "any", countType = "imageCountMoreThan", countNumber = 5 }
+      action       = { type = "expire" }
+    }]
+  })
 }
 
 # ============================================================================ IAM (separate roles per task)
@@ -456,7 +529,7 @@ resource "aws_iam_role_policy" "orchestrator_exec_cmd" {
   })
 }
 
-# Explicit deny: the orchestrator must never obtain RDS credentials through AWS either.
+# Explicit deny: the orchestrator must never obtain database credentials through AWS either.
 resource "aws_iam_role_policy" "orchestrator_deny_db" {
   name = "deny-database-access"
   role = aws_iam_role.task_orchestrator.id
@@ -471,7 +544,8 @@ resource "aws_iam_role_policy" "orchestrator_deny_db" {
 }
 
 resource "aws_iam_role" "flow_logs" {
-  name = "${local.name}-flow-logs"
+  count = local.hardened ? 1 : 0
+  name  = "${local.name}-flow-logs"
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
     Statement = [{
@@ -483,14 +557,15 @@ resource "aws_iam_role" "flow_logs" {
 }
 
 resource "aws_iam_role_policy" "flow_logs" {
-  name = "write-flow-logs"
-  role = aws_iam_role.flow_logs.id
+  count = local.hardened ? 1 : 0
+  name  = "write-flow-logs"
+  role  = aws_iam_role.flow_logs[0].id
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = [{
       Effect   = "Allow"
       Action   = ["logs:CreateLogStream", "logs:PutLogEvents", "logs:DescribeLogStreams"]
-      Resource = "${aws_cloudwatch_log_group.flow.arn}:*"
+      Resource = "${aws_cloudwatch_log_group.flow[0].arn}:*"
     }]
   })
 }
@@ -500,14 +575,15 @@ resource "aws_iam_role_policy" "flow_logs" {
 resource "aws_cloudwatch_log_group" "task" {
   for_each          = toset(["mcp", "orchestrator"])
   name              = "/ecs/${local.name}/${each.value}"
-  retention_in_days = var.log_retention_days
-  kms_key_id        = aws_kms_key.data.arn
+  retention_in_days = local.log_retention_days
+  kms_key_id        = local.kms_key_arn
 }
 
 resource "aws_cloudwatch_log_group" "flow" {
+  count             = local.hardened ? 1 : 0
   name              = "/vpc/${local.name}/flow"
-  retention_in_days = var.log_retention_days
-  kms_key_id        = aws_kms_key.data.arn
+  retention_in_days = local.log_retention_days
+  kms_key_id        = local.kms_key_arn
 }
 
 # ============================================================================ ECS
@@ -516,7 +592,7 @@ resource "aws_ecs_cluster" "this" {
   name = "${local.name}-cluster"
   setting {
     name  = "containerInsights"
-    value = "enabled"
+    value = local.hardened ? "enabled" : "disabled"
   }
 }
 
@@ -554,8 +630,8 @@ resource "aws_ecs_task_definition" "mcp" {
   family                   = "${local.name}-mcp-server"
   requires_compatibilities = ["FARGATE"]
   network_mode             = "awsvpc"
-  cpu                      = 512
-  memory                   = 1024
+  cpu                      = local.mcp_cpu
+  memory                   = local.mcp_memory
   execution_role_arn       = aws_iam_role.exec["mcp"].arn
   task_role_arn            = aws_iam_role.task_mcp.arn
   runtime_platform {
@@ -577,8 +653,8 @@ resource "aws_ecs_task_definition" "mcp" {
       { name = "VAULT_AWS_ROLE", value = "mcp-server" },
       { name = "VAULT_AWS_REGION", value = var.aws_region },
       { name = "VAULT_DB_ROLE", value = "agent-readonly" },
-      { name = "PG_HOST", value = aws_db_instance.ops.address },
-      { name = "PG_PORT", value = tostring(aws_db_instance.ops.port) },
+      { name = "PG_HOST", value = local.pg_host },
+      { name = "PG_PORT", value = tostring(local.pg_port) },
       { name = "PG_DATABASE", value = var.db_name },
       { name = "PG_SSLMODE", value = "require" },
     ])
@@ -625,6 +701,7 @@ resource "aws_ecs_task_definition" "orchestrator" {
     readonlyRootFilesystem = false
     name                   = "orchestrator"
     # Interactive HITL CLI: started on demand and entered via `aws ecs execute-command`.
+    # Billed only while a session runs (the task stops itself after an hour).
     image      = "${aws_ecr_repository.repo["zt-orchestrator"].repository_url}:${var.orchestrator_image_tag}"
     user       = "10001"
     entryPoint = ["sleep"]
@@ -641,6 +718,8 @@ resource "aws_ecs_task_definition" "orchestrator" {
       { name = "MCP_HTTP_URL", value = "http://mcp.agent.internal:${local.mcp_port}/mcp" },
       { name = "OPENROUTER_BASE_URL", value = "https://openrouter.ai/api/v1" },
       { name = "FRONTIER_MODEL", value = var.frontier_model },
+      { name = "PLANNER_BACKEND", value = var.planner_backend },
+      { name = "MAX_TOOL_CALLS", value = tostring(var.max_tool_calls) },
       { name = "LMSTUDIO_BASE_URL", value = var.edge_llm_base_url },
       { name = "REQUIRE_LOCAL_SCRUB", value = tostring(var.require_local_scrub) },
       { name = "CHECKPOINT_BACKEND", value = "sqlite" },
@@ -668,9 +747,9 @@ resource "aws_ecs_service" "mcp" {
   propagate_tags         = "SERVICE"
 
   network_configuration {
-    subnets          = aws_subnet.data[*].id
+    subnets          = local.mcp_subnets
     security_groups  = [aws_security_group.mcp.id]
-    assign_public_ip = false
+    assign_public_ip = local.assign_public_ip
   }
 
   service_registries {
@@ -681,21 +760,67 @@ resource "aws_ecs_service" "mcp" {
     enable   = true
     rollback = true
   }
+
+  lifecycle {
+    ignore_changes = [desired_count] # managed by the business-hours schedule below
+  }
+}
+
+# --- Business-hours schedule: scale the always-on MCP task to 0 nights & weekends.
+resource "aws_appautoscaling_target" "mcp" {
+  count              = var.mcp_business_hours_only ? 1 : 0
+  service_namespace  = "ecs"
+  resource_id        = "service/${aws_ecs_cluster.this.name}/${aws_ecs_service.mcp.name}"
+  scalable_dimension = "ecs:service:DesiredCount"
+  min_capacity       = 0
+  max_capacity       = 1
+}
+
+resource "aws_appautoscaling_scheduled_action" "mcp_up" {
+  count              = var.mcp_business_hours_only ? 1 : 0
+  name               = "${local.name}-mcp-business-hours-start"
+  service_namespace  = aws_appautoscaling_target.mcp[0].service_namespace
+  resource_id        = aws_appautoscaling_target.mcp[0].resource_id
+  scalable_dimension = aws_appautoscaling_target.mcp[0].scalable_dimension
+  schedule           = var.business_hours_start_cron
+  timezone           = var.business_hours_timezone
+  scalable_target_action {
+    min_capacity = 1
+    max_capacity = 1
+  }
+}
+
+resource "aws_appautoscaling_scheduled_action" "mcp_down" {
+  count              = var.mcp_business_hours_only ? 1 : 0
+  name               = "${local.name}-mcp-business-hours-stop"
+  service_namespace  = aws_appautoscaling_target.mcp[0].service_namespace
+  resource_id        = aws_appautoscaling_target.mcp[0].resource_id
+  scalable_dimension = aws_appautoscaling_target.mcp[0].scalable_dimension
+  schedule           = var.business_hours_stop_cron
+  timezone           = var.business_hours_timezone
+  scalable_target_action {
+    min_capacity = 0
+    max_capacity = 0
+  }
 }
 
 # ============================================================================ outputs
+
+output "cost_profile" {
+  value = var.cost_profile
+}
 
 output "ecr_repositories" {
   value = { for k, r in aws_ecr_repository.repo : k => r.repository_url }
 }
 
-output "rds_endpoint" {
-  value = aws_db_instance.ops.address
+output "database_endpoint" {
+  value = local.pg_host
 }
 
 output "rds_master_secret_arn" {
   description = "Read ONCE by the Vault operator to configure the DB engine, then `rotate-root`."
-  value       = aws_db_instance.ops.master_user_secret[0].secret_arn
+  value       = try(aws_db_instance.ops[0].master_user_secret[0].secret_arn, null)
 }
 
 output "vault_aws_auth_bindings" {
@@ -717,7 +842,7 @@ output "run_hitl_cli" {
     TASK=$(aws ecs run-task --cluster ${aws_ecs_cluster.this.name} \
       --task-definition ${aws_ecs_task_definition.orchestrator.family} --launch-type FARGATE \
       --enable-execute-command \
-      --network-configuration 'awsvpcConfiguration={subnets=[${join(",", aws_subnet.app[*].id)}],securityGroups=[${aws_security_group.orchestrator.id}],assignPublicIp=DISABLED}' \
+      --network-configuration 'awsvpcConfiguration={subnets=[${join(",", local.orch_subnets)}],securityGroups=[${aws_security_group.orchestrator.id}],assignPublicIp=${local.assign_public_ip ? "ENABLED" : "DISABLED"}}' \
       --query 'tasks[0].taskArn' --output text)
     aws ecs wait tasks-running --cluster ${aws_ecs_cluster.this.name} --tasks $TASK
     aws ecs execute-command --cluster ${aws_ecs_cluster.this.name} --task $TASK \
