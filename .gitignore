@@ -1,0 +1,21 @@
+# --- secrets & local state: NEVER commit -------------------------------------
+.env
+.secrets/
+.state/
+*.pem
+*.key
+*.tfstate
+*.tfstate.*
+.terraform/
+*.tfvars
+!example.tfvars
+
+# --- python ------------------------------------------------------------------
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/

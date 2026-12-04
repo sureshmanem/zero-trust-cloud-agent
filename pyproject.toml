@@ -1,0 +1,68 @@
+[project]
+name = "zero-trust-cloud-agent"
+version = "0.1.0"
+description = "Zero-Trust CloudOps & Database Diagnostic Agent (hybrid edge-to-cloud POC)"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    # MCP tool server (trust boundary around PostgreSQL)
+    "mcp>=1.12",
+    "sqlglot>=26.0",
+    "hvac>=2.3",
+    "psycopg[binary]>=3.2",
+    "pydantic>=2.9",
+    "anyio>=4.4",
+    # Orchestrator
+    "langgraph>=0.6",
+    "langgraph-checkpoint-sqlite>=2.0",
+    "aiosqlite>=0.20",
+    "openai>=1.60",
+    "rich>=13.9",
+    "python-dotenv>=1.0",
+    # Observability (Arize Phoenix speaks OTLP)
+    "opentelemetry-sdk>=1.29",
+    "opentelemetry-exporter-otlp-proto-http>=1.29",
+    "openinference-instrumentation-openai>=0.1.20",
+]
+
+[project.optional-dependencies]
+postgres-checkpoint = ["langgraph-checkpoint-postgres>=2.0"]
+aws = ["boto3>=1.35"]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "pytest-asyncio>=0.25",
+    "ruff>=0.8",
+]
+
+[project.scripts]
+zt-mcp-server = "mcp_server.server:main"
+zt-agent = "orchestrator.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["mcp_server", "orchestrator"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+markers = [
+    "integration: requires the local podman stack (Postgres + Vault) — run with ZT_LIVE=1",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "S", "ASYNC"]
+ignore = ["S101"]  # asserts are fine in tests
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S"]
+"orchestrator/security.py" = ["E501"]  # long regexes read better on one line

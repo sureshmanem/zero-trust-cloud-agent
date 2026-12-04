@@ -1,0 +1,105 @@
+# Local zero-trust dev stack for rootless Podman (also works with `docker compose`).
+#
+#   make up      # generates a one-time bootstrap secret, starts the stack
+#   make vault   # init/unseal Vault, wire DB secrets engine, rotate the PG root password
+#
+# Footprint: Postgres ~150 MB, Vault ~100 MB, Phoenix ~600 MB. LM Studio runs natively
+# on the host (Metal/MLX) — it is NOT containerised, so the GPU stays available to it.
+#
+# All ports bind to 127.0.0.1 only. No secret values live in this file: the Postgres
+# bootstrap password is a file-backed secret that Vault rotates away on first setup.
+
+name: zero-trust-cloud-agent
+
+services:
+  postgres:
+    image: docker.io/library/postgres:17-alpine
+    container_name: zt-postgres
+    environment:
+      POSTGRES_DB: opsdb
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD_FILE: /run/secrets/pg_bootstrap_password
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256"
+    secrets:
+      - pg_bootstrap_password
+    command:
+      - postgres
+      - -c
+      - shared_preload_libraries=pg_stat_statements
+      - -c
+      - log_connections=on
+      - -c
+      - log_disconnections=on
+      - -c
+      - password_encryption=scram-sha-256
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./scripts/init_db.sql:/docker-entrypoint-initdb.d/01_init_db.sql:ro,Z
+    ports:
+      - "127.0.0.1:5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d opsdb"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    deploy:
+      resources:
+        limits:
+          memory: 1g
+    restart: unless-stopped
+
+  vault:
+    # Server mode with file storage (NOT `-dev`): there is no well-known root token.
+    image: docker.io/hashicorp/vault:1.18
+    container_name: zt-vault
+    command: ["server"]
+    environment:
+      VAULT_ADDR: http://127.0.0.1:8200
+      VAULT_LOCAL_CONFIG: >-
+        {"storage": {"file": {"path": "/vault/file"}},
+         "listener": [{"tcp": {"address": "0.0.0.0:8200", "tls_disable": true}}],
+         "api_addr": "http://127.0.0.1:8200",
+         "disable_mlock": true,
+         "ui": true,
+         "default_lease_ttl": "10m",
+         "max_lease_ttl": "1h"}
+    cap_add:
+      - IPC_LOCK
+    volumes:
+      - vault_data:/vault/file
+    ports:
+      - "127.0.0.1:8200:8200"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          memory: 512m
+    restart: unless-stopped
+
+  phoenix:
+    # Arize Phoenix: trace UI on :6006, OTLP/HTTP at /v1/traces, OTLP/gRPC on :4317.
+    image: docker.io/arizephoenix/phoenix:latest  # pin a version tag for reproducible builds
+    container_name: zt-phoenix
+    environment:
+      PHOENIX_WORKING_DIR: /mnt/data
+    volumes:
+      - phoenix_data:/mnt/data
+    ports:
+      - "127.0.0.1:6006:6006"
+      - "127.0.0.1:4317:4317"
+    deploy:
+      resources:
+        limits:
+          memory: 2g
+    restart: unless-stopped
+
+secrets:
+  pg_bootstrap_password:
+    file: ./.secrets/pg_bootstrap_password
+
+volumes:
+  pg_data:
+  vault_data:
+  phoenix_data:

@@ -1,0 +1,9 @@
+.env
+.secrets/
+.state/
+.venv/
+.git/
+.terraform/
+**/__pycache__
+tests/
+infra/
